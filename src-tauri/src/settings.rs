@@ -1462,7 +1462,8 @@ fn self_update_possible() -> bool {
 
 #[cfg(not(target_os = "linux"))]
 fn self_update_possible() -> bool {
-    true
+    // Updates are managed externally for this build.
+    false
 }
 
 /// Update checks are forced off (without touching the persisted setting) when
