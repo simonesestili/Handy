@@ -169,6 +169,7 @@ impl<'a> StreamSession<'a> {
             let perf = Arc::clone(&perf);
             let app_handle = tm.app_handle.clone();
             let preview_script = PreviewScript::new(settings.chinese_script, &output_language);
+            let hook = crate::live_transcription_hook::current();
             move |progress: StreamProgress| {
                 let mut perf = lock_perf(&perf);
                 perf.record_compute(progress.elapsed);
@@ -178,6 +179,7 @@ impl<'a> StreamSession<'a> {
                     let (committed, tentative) =
                         preview_script.convert(&text.committed, &text.tentative);
                     emit_stream_text(&app_handle, &committed, &tentative);
+                    crate::live_transcription_hook::partial(&hook, &committed, &tentative);
                 }
                 perf.maybe_log();
             }

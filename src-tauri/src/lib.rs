@@ -14,6 +14,7 @@ mod helpers;
 mod input;
 mod language_detection;
 mod languages;
+mod live_transcription_hook;
 mod llm_client;
 mod managers;
 mod memory;

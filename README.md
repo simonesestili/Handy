@@ -143,6 +143,27 @@ EOF
 chmod +x transcription
 ```
 
+### Live transcription hook
+
+Handy can stream recording status and partial transcriptions to an external program in real time. Place an executable at `hooks/live-transcription` in [Handy's app data folder](#transcription-hook). Only use a program you trust with your dictated words.
+
+Handy starts one process per recording and writes one JSON object per line to its standard input. Handy ignores the program's output.
+
+```jsonl
+{"event":"started","session":42}
+{"event":"ready"}
+{"event":"partial","committed":"Send the","tentative":"draft"}
+{"event":"transcribing"}
+{"event":"partial","committed":"Send the draft.","tentative":""}
+{"event":"finished"}
+```
+
+`ready` means the microphone is receiving audio. With a streaming model, each `partial` gives the current preview. Replace the previous preview with `committed` followed by `tentative`. Tentative words may change, and slow readers may miss intermediate updates.
+
+`transcribing` marks the end of recording. A final `partial` may still arrive. Clear the preview on `finished`, `cancelled`, or end of input. Use `session` to ignore events from older recordings.
+
+To change what Handy pastes, use the separate [transcription hook](#transcription-hook).
+
 ## Known Issues & Current Limitations
 
 This project is actively being developed and has some [known issues](https://github.com/cjpais/Handy/issues). We believe in transparency about the current state:

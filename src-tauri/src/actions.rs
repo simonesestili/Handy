@@ -625,6 +625,7 @@ impl ShortcutAction for TranscribeAction {
                     recording_start_time.elapsed()
                 );
                 let generation = readiness.generation();
+                let hook = crate::live_transcription_hook::current();
                 let app_clone = app.clone();
                 let rm_clone = Arc::clone(&rm);
                 std::thread::spawn(move || {
@@ -654,6 +655,9 @@ impl ShortcutAction for TranscribeAction {
                     }
 
                     debug!("Microphone is receiving samples; recording is ready");
+                    if let Some(tx) = hook.and_then(|hook| hook.upgrade()) {
+                        let _ = tx.try_send(crate::live_transcription_hook::Event::Ready);
+                    }
                     utils::emit_recording_ready(&app_clone);
 
                     // The start chime is a readiness cue, so it must follow the
@@ -888,6 +892,11 @@ impl ShortcutAction for TranscribeAction {
                             if final_text.is_empty() {
                                 finish_without_text(&ah, input_silent, sample_count, stop_time);
                             } else {
+                                crate::live_transcription_hook::partial(
+                                    &crate::live_transcription_hook::current(),
+                                    &final_text,
+                                    "",
+                                );
                                 let ah_clone = ah.clone();
                                 let paste_time = Instant::now();
                                 let post_process_failed = processed.post_process_failed;
@@ -904,8 +913,10 @@ impl ShortcutAction for TranscribeAction {
                                             debug!(
                                                 "Transcription operation cancelled before paste"
                                             );
-                                            utils::hide_recording_overlay(&ah_clone);
-                                            set_tray_state(&ah_clone, TrayIconState::Idle);
+                                            if RECORDING_SESSION.load(Ordering::SeqCst) == session {
+                                                utils::hide_recording_overlay(&ah_clone);
+                                                set_tray_state(&ah_clone, TrayIconState::Idle);
+                                            }
                                             return;
                                         }
 

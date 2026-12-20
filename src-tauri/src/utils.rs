@@ -236,6 +236,7 @@ pub fn cancel_current_operation(app: &AppHandle) {
     tm.cancel_transcription();
 
     // Update tray icon and hide overlay
+    crate::live_transcription_hook::finish(crate::live_transcription_hook::Event::Cancelled);
     set_tray_state(app, crate::tray::TrayIconState::Idle);
     hide_recording_overlay(app);
 
