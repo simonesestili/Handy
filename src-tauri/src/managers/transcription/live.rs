@@ -5,8 +5,8 @@ use std::iter::Peekable;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use log::{debug, error, info};
-use transcribe_cpp::StreamOptions;
+use log::{debug, error, info, warn};
+use transcribe_cpp::{ParakeetBufferedStreamOptions, StreamExtension, StreamOptions};
 
 use super::chunked::{ChunkSetup, ChunkedDecode, PendingSetup};
 use super::policy::LiveDecode;
@@ -33,17 +33,51 @@ enum LiveDecoder<'a> {
 /// A decoded text and the language the model detected in it, if any.
 type Decoded = (String, Option<String>);
 
+// Only override the chunk. Both context windows stay at the model defaults.
+fn stream_options(buffered_parakeet: bool, chunk_ms: Option<u16>) -> StreamOptions {
+    let Some(ms) = chunk_ms.filter(|_| buffered_parakeet) else {
+        return StreamOptions::default();
+    };
+    if ms == 0 || !ms.is_multiple_of(80) {
+        warn!("Ignoring parakeet_stream_chunk_ms: expected a positive multiple of 80 ms");
+        return StreamOptions::default();
+    }
+    let parakeet = ParakeetBufferedStreamOptions {
+        chunk_ms: Some(i32::from(ms)),
+        ..Default::default()
+    };
+    StreamOptions {
+        family: Some(StreamExtension::ParakeetBuffered(parakeet)),
+        ..Default::default()
+    }
+}
+
 // Only take audio frames. Leave Finalize (including its reply channel) or
 // Cancel in the same queue, even when the recording ends between drafts.
 fn preview_opening(
     commands: &mut Peekable<impl Iterator<Item = StreamCmd>>,
     cancelled: &AtomicBool,
+    options: &StreamOptions,
     mut draft: impl FnMut(&[f32]) -> bool,
 ) -> Option<Vec<f32>> {
     const HALF_SECOND: usize = 8_000; // 16 kHz mono
+    const MAX_OPENING: usize = 4 * HALF_SECOND;
+
+    // Unified English needs one chunk plus 1040 ms of lookahead. Hand
+    // off early if the stream can update before the next half-second draft.
+    let cutoff = match &options.family {
+        Some(StreamExtension::ParakeetBuffered(params)) => {
+            let first_update = (params.chunk_ms.unwrap_or(1040) as usize + 1040) * 16;
+            first_update.min(MAX_OPENING)
+        }
+        _ => MAX_OPENING,
+    };
     let mut audio = Vec::new();
     let mut next = HALF_SECOND;
-    while let Some(StreamCmd::Feed(frame)) = commands.peek() {
+    while next < cutoff {
+        let Some(StreamCmd::Feed(frame)) = commands.peek() else {
+            break;
+        };
         if cancelled.load(Ordering::Acquire) {
             return None;
         }
@@ -51,7 +85,7 @@ fn preview_opening(
         commands.next();
         if audio.len() >= next {
             // A late first frame can already contain the whole opening.
-            if audio.len() >= 4 * HALF_SECOND || !draft(&audio) || next == 3 * HALF_SECOND {
+            if audio.len() >= cutoff || !draft(&audio) {
                 break;
             }
             next += HALF_SECOND;
@@ -85,16 +119,18 @@ impl<'a> LiveSession<'a> {
                 // A stream's language is fixed before any audio, so it can't
                 // be detected; a detect plan falls back.
                 let setup = tm.setup_for(info, &settings, &plan, &[]);
-                // Unified English's first native update needs 1040 ms of speech
-                // and 1040 ms of lookahead. Use the already-loaded model for a
-                // few tentative snapshots. Replay every sample to the ordinary
-                // stream so the preview never changes which words get pasted.
+                let options = stream_options(
+                    info.supports_parakeet_buffered_stream,
+                    settings.parakeet_stream_chunk_ms,
+                );
+                // Replay every opening sample to the stream. Only the stream
+                // decides which words get pasted.
                 let hook = crate::live_transcription_hook::current();
                 let mut opening = Vec::new();
                 if hook.is_some() && info.arch == "parakeet" && info.variant == "unified-en-0.6b" {
                     let mark = tm.engine.cancel_mark();
                     tm.stream_active.store(true, Ordering::Release);
-                    opening = preview_opening(commands, cancelled, |audio| {
+                    opening = preview_opening(commands, cancelled, &options, |audio| {
                         if !tm.router.is_open() {
                             return false;
                         }
@@ -109,7 +145,8 @@ impl<'a> LiveSession<'a> {
                         true
                     })?;
                 }
-                let mut stream = StreamSession::begin(tm, info, &settings, &setup, model_id)?;
+                let mut stream =
+                    StreamSession::begin(tm, info, &settings, &setup, model_id, options)?;
                 if !opening.is_empty() {
                     stream.feed(opening);
                 }
@@ -216,6 +253,7 @@ impl<'a> StreamSession<'a> {
         settings: &AppSettings,
         setup: &RunSetup,
         model_id: &str,
+        options: StreamOptions,
     ) -> Option<Self> {
         let output_language = setup.output_language(settings, None);
 
@@ -245,13 +283,10 @@ impl<'a> StreamSession<'a> {
         // Run the stream in the engine's worker process. Feeds are queued
         // without waiting; a crashed or hung worker makes finalize report no
         // result, and the caller falls back to batch transcription.
-        // StreamOptions::default() uses CommitPolicy::Auto and lets the
-        // family pick its own streaming strategy (no family-specific ext).
-        let stream = match tm.engine.start_stream(
-            setup.run_options.clone(),
-            StreamOptions::default(),
-            on_progress,
-        ) {
+        let stream = match tm
+            .engine
+            .start_stream(setup.run_options.clone(), options, on_progress)
+        {
             Ok(stream) => stream,
             Err(e) => {
                 error!("Failed to begin stream: {}", e);
@@ -322,8 +357,48 @@ impl<'a> StreamSession<'a> {
 }
 
 #[cfg(test)]
-mod opening_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn only_buffered_parakeet_accepts_a_valid_chunk_override() {
+        for (supported, ms) in [
+            (false, Some(320)),
+            (true, None),
+            (true, Some(0)),
+            (true, Some(301)),
+        ] {
+            assert_eq!(stream_options(supported, ms), StreamOptions::default());
+        }
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"parakeet_stream_chunk_ms":320}"#).unwrap();
+        let options = stream_options(true, settings.parakeet_stream_chunk_ms);
+        let Some(StreamExtension::ParakeetBuffered(params)) = options.family else {
+            panic!("missing buffered streaming options");
+        };
+        assert_eq!(params.chunk_ms, Some(320));
+        assert_eq!(params.left_ms, None);
+        assert_eq!(params.right_ms, None);
+    }
+
+    #[test]
+    fn short_chunks_hand_off_before_the_next_draft() {
+        let mut commands = (0..40).map(|_| StreamCmd::Feed(vec![0.0; 800])).peekable();
+        let mut drafts = 0;
+        let opening = preview_opening(
+            &mut commands,
+            &AtomicBool::new(false),
+            &stream_options(true, Some(160)),
+            |_| {
+                drafts += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(drafts, 2);
+        assert_eq!(opening.len(), 16_000);
+        assert_eq!(commands.count(), 20);
+    }
 
     #[test]
     fn drafts_preserve_every_frame_and_the_finalize_handshake() {
@@ -339,11 +414,16 @@ mod opening_tests {
                 }])
                 .peekable();
             let mut drafts = 0;
-            let mut replay = preview_opening(&mut commands, &AtomicBool::new(false), |pcm| {
-                drafts += 1;
-                assert_eq!(pcm, &audio[..drafts * 8000]);
-                true
-            })
+            let mut replay = preview_opening(
+                &mut commands,
+                &AtomicBool::new(false),
+                &StreamOptions::default(),
+                |pcm| {
+                    drafts += 1;
+                    assert_eq!(pcm, &audio[..drafts * 8000]);
+                    true
+                },
+            )
             .unwrap();
             assert_eq!(drafts, expected);
             while let Some(StreamCmd::Feed(pcm)) = commands.peek() {
@@ -364,7 +444,7 @@ mod opening_tests {
             let mut commands = [StreamCmd::Feed(vec![0.2; 8000]), StreamCmd::Cancel]
                 .into_iter()
                 .peekable();
-            let opening = preview_opening(&mut commands, &flag, |_| {
+            let opening = preview_opening(&mut commands, &flag, &StreamOptions::default(), |_| {
                 flag.store(cancel, Ordering::Release);
                 false
             });

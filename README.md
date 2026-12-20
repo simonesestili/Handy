@@ -164,6 +164,10 @@ Handy starts one process per recording and writes one JSON object per line to it
 
 To change what Handy pastes, use the separate [transcription hook](#transcription-hook).
 
+#### Buffered Parakeet streams
+
+In `settings_store.json`, set `settings.parakeet_stream_chunk_ms` to a positive multiple of 80 to adjust how much new audio the model processes per step. Leave it unset for the model default. Smaller chunks can deliver words sooner and use more processing time. The model keeps its usual lookahead. Chunk size can affect the final transcript even without a preview hook.
+
 ## Known Issues & Current Limitations
 
 This project is actively being developed and has some [known issues](https://github.com/cjpais/Handy/issues). We believe in transparency about the current state:

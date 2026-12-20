@@ -16,7 +16,8 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 use transcribe_cpp::{
-    Backend, BackendMask, DeviceType, ErrorKind, Feature, Model, ModelOptions, Session, Stream,
+    sys::TRANSCRIBE_EXT_KIND_PARAKEET_BUFFERED_STREAM, Backend, BackendMask, DeviceType, ErrorKind,
+    ExtSlot, Feature, Model, ModelOptions, Session, Stream,
 };
 
 /// Prefix on worker log lines so the parent can tell them apart from raw
@@ -348,6 +349,10 @@ fn load(
         supports_initial_prompt: model.supports(Feature::InitialPrompt),
         supports_long_form: model.supports(Feature::LongForm),
         supports_vocabulary: model.supports(Feature::Vocabulary),
+        supports_parakeet_buffered_stream: model.accepts_ext(
+            ExtSlot::Stream,
+            TRANSCRIBE_EXT_KIND_PARAKEET_BUFFERED_STREAM,
+        ),
     };
     Ok((session, info))
 }
