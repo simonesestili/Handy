@@ -1169,7 +1169,11 @@ long_form_chunking?: boolean;
 /**
  * Optional chunk length for buffered Parakeet streams, in milliseconds.
  */
-parakeet_stream_chunk_ms?: number | null; language_detection?: LanguageDetectionMode; 
+parakeet_stream_chunk_ms?: number | null; 
+/**
+ * Optional right context for buffered Parakeet streams, in milliseconds.
+ */
+parakeet_stream_lookahead_ms?: number | null; language_detection?: LanguageDetectionMode; 
 /**
  * Seconds of speech the language detector hears (debug). Read through
  * [`AppSettings::language_detection_window_samples`], which clamps it.

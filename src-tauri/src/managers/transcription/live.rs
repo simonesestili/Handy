@@ -33,17 +33,30 @@ enum LiveDecoder<'a> {
 /// A decoded text and the language the model detected in it, if any.
 type Decoded = (String, Option<String>);
 
-// Only override the chunk. Both context windows stay at the model defaults.
-fn stream_options(buffered_parakeet: bool, chunk_ms: Option<u16>) -> StreamOptions {
-    let Some(ms) = chunk_ms.filter(|_| buffered_parakeet) else {
+fn stream_options(buffered_parakeet: bool, settings: &AppSettings) -> StreamOptions {
+    if !buffered_parakeet {
         return StreamOptions::default();
+    }
+    let chunk_ms = match settings.parakeet_stream_chunk_ms {
+        Some(ms) if ms == 0 || !ms.is_multiple_of(80) => {
+            warn!("Ignoring parakeet_stream_chunk_ms: expected a positive multiple of 80 ms");
+            None
+        }
+        value => value,
     };
-    if ms == 0 || !ms.is_multiple_of(80) {
-        warn!("Ignoring parakeet_stream_chunk_ms: expected a positive multiple of 80 ms");
+    let right_ms = match settings.parakeet_stream_lookahead_ms {
+        Some(ms) if !ms.is_multiple_of(80) => {
+            warn!("Ignoring parakeet_stream_lookahead_ms: expected a multiple of 80 ms");
+            None
+        }
+        value => value,
+    };
+    if chunk_ms.is_none() && right_ms.is_none() {
         return StreamOptions::default();
     }
     let parakeet = ParakeetBufferedStreamOptions {
-        chunk_ms: Some(i32::from(ms)),
+        chunk_ms: chunk_ms.map(i32::from),
+        right_ms: right_ms.map(i32::from),
         ..Default::default()
     };
     StreamOptions {
@@ -63,12 +76,12 @@ fn preview_opening(
     const HALF_SECOND: usize = 8_000; // 16 kHz mono
     const MAX_OPENING: usize = 4 * HALF_SECOND;
 
-    // Unified English needs one chunk plus 1040 ms of lookahead. Hand
-    // off early if the stream can update before the next half-second draft.
+    // Unified English defaults to 1040 ms each for the chunk and lookahead.
+    // Hand off before the first update, even when only one is overridden.
     let cutoff = match &options.family {
         Some(StreamExtension::ParakeetBuffered(params)) => {
-            let first_update = (params.chunk_ms.unwrap_or(1040) as usize + 1040) * 16;
-            first_update.min(MAX_OPENING)
+            let first_ms = params.chunk_ms.unwrap_or(1040) + params.right_ms.unwrap_or(1040);
+            (first_ms as usize * 16).min(MAX_OPENING)
         }
         _ => MAX_OPENING,
     };
@@ -119,10 +132,7 @@ impl<'a> LiveSession<'a> {
                 // A stream's language is fixed before any audio, so it can't
                 // be detected; a detect plan falls back.
                 let setup = tm.setup_for(info, &settings, &plan, &[]);
-                let options = stream_options(
-                    info.supports_parakeet_buffered_stream,
-                    settings.parakeet_stream_chunk_ms,
-                );
+                let options = stream_options(info.supports_parakeet_buffered_stream, &settings);
                 // Replay every opening sample to the stream. Only the stream
                 // decides which words get pasted.
                 let hook = crate::live_transcription_hook::current();
@@ -361,43 +371,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_buffered_parakeet_accepts_a_valid_chunk_override() {
-        for (supported, ms) in [
-            (false, Some(320)),
-            (true, None),
-            (true, Some(0)),
-            (true, Some(301)),
-        ] {
-            assert_eq!(stream_options(supported, ms), StreamOptions::default());
-        }
-        let settings: AppSettings =
-            serde_json::from_str(r#"{"parakeet_stream_chunk_ms":320}"#).unwrap();
-        let options = stream_options(true, settings.parakeet_stream_chunk_ms);
-        let Some(StreamExtension::ParakeetBuffered(params)) = options.family else {
-            panic!("missing buffered streaming options");
+    fn buffered_stream_overrides_are_independent() {
+        let mut settings: AppSettings = serde_json::from_str(
+            r#"{"parakeet_stream_chunk_ms":560,"parakeet_stream_lookahead_ms":560}"#,
+        )
+        .unwrap();
+        assert_eq!(stream_options(false, &settings), StreamOptions::default());
+        let params = |settings: &AppSettings| {
+            let Some(StreamExtension::ParakeetBuffered(p)) = stream_options(true, settings).family
+            else {
+                panic!("missing buffered streaming options");
+            };
+            assert_eq!(p.left_ms, None);
+            (p.chunk_ms, p.right_ms)
         };
-        assert_eq!(params.chunk_ms, Some(320));
-        assert_eq!(params.left_ms, None);
-        assert_eq!(params.right_ms, None);
+        assert_eq!(params(&settings), (Some(560), Some(560)));
+        settings.parakeet_stream_lookahead_ms = Some(301);
+        assert_eq!(params(&settings), (Some(560), None));
+        settings.parakeet_stream_chunk_ms = Some(0);
+        assert_eq!(stream_options(true, &settings), StreamOptions::default());
+        settings.parakeet_stream_chunk_ms = Some(301);
+        settings.parakeet_stream_lookahead_ms = Some(0);
+        assert_eq!(params(&settings), (None, Some(0)));
+        settings.parakeet_stream_chunk_ms = Some(320);
+        assert_eq!(params(&settings), (Some(320), Some(0)));
+        assert_eq!(
+            stream_options(true, &AppSettings::default()),
+            StreamOptions::default()
+        );
     }
 
     #[test]
-    fn short_chunks_hand_off_before_the_next_draft() {
-        let mut commands = (0..40).map(|_| StreamCmd::Feed(vec![0.0; 800])).peekable();
-        let mut drafts = 0;
-        let opening = preview_opening(
-            &mut commands,
-            &AtomicBool::new(false),
-            &stream_options(true, Some(160)),
-            |_| {
-                drafts += 1;
-                true
-            },
-        )
-        .unwrap();
-        assert_eq!(drafts, 2);
-        assert_eq!(opening.len(), 16_000);
-        assert_eq!(commands.count(), 20);
+    fn opening_drafts_stop_before_the_first_stream_update() {
+        for (chunk, lookahead, expected) in [
+            (Some(560), None, 3),
+            (None, Some(320), 2),
+            (Some(560), Some(560), 2),
+            (Some(160), None, 2),
+            (Some(160), Some(0), 0),
+        ] {
+            let settings = AppSettings {
+                parakeet_stream_chunk_ms: chunk,
+                parakeet_stream_lookahead_ms: lookahead,
+                ..Default::default()
+            };
+            let mut commands = (0..40).map(|_| StreamCmd::Feed(vec![0.0; 800])).peekable();
+            let mut drafts = 0;
+            let opening = preview_opening(
+                &mut commands,
+                &AtomicBool::new(false),
+                &stream_options(true, &settings),
+                |_| {
+                    drafts += 1;
+                    true
+                },
+            )
+            .unwrap();
+            assert_eq!(drafts, expected);
+            assert_eq!(opening.len(), expected * 8_000);
+            assert_eq!(commands.count(), 40 - expected * 10);
+        }
     }
 
     #[test]

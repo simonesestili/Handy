@@ -166,7 +166,12 @@ To change what Handy pastes, use the separate [transcription hook](#transcriptio
 
 #### Buffered Parakeet streams
 
-In `settings_store.json`, set `settings.parakeet_stream_chunk_ms` to a positive multiple of 80 to adjust how much new audio the model processes per step. Leave it unset for the model default. Smaller chunks can deliver words sooner and use more processing time. The model keeps its usual lookahead. Chunk size can affect the final transcript even without a preview hook.
+In the `settings` object of `settings_store.json`, two optional values control buffered Parakeet streaming. Leave either unset or set it to `null` to use the model default.
+
+- `parakeet_stream_chunk_ms` controls how much new audio the model processes per step. Use a positive multiple of 80 ms. Smaller chunks run the model more often.
+- `parakeet_stream_lookahead_ms` controls how much additional audio the model hears before committing each chunk. Use a multiple of 80 ms, including zero. Shorter lookahead reduces delay and can reduce accuracy.
+
+Both settings can affect the final transcript even without a preview hook.
 
 ## Known Issues & Current Limitations
 

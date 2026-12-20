@@ -564,6 +564,9 @@ pub struct AppSettings {
     /// Optional chunk length for buffered Parakeet streams, in milliseconds.
     #[serde(default)]
     pub parakeet_stream_chunk_ms: Option<u16>,
+    /// Optional right context for buffered Parakeet streams, in milliseconds.
+    #[serde(default)]
+    pub parakeet_stream_lookahead_ms: Option<u16>,
     #[serde(default)]
     pub language_detection: LanguageDetectionMode,
     /// Seconds of speech the language detector hears (debug). Read through
@@ -1077,6 +1080,7 @@ pub fn get_default_settings() -> AppSettings {
         vad_backend: VadBackend::default(),
         long_form_chunking: default_long_form_chunking(),
         parakeet_stream_chunk_ms: None,
+        parakeet_stream_lookahead_ms: None,
         language_detection: LanguageDetectionMode::default(),
         language_detection_window_secs: default_language_detection_window_secs(),
         overlay_style: default_overlay_style(),
