@@ -890,15 +890,18 @@ impl TranscriptionManager {
             ModelTraits::of(&info),
             get_settings(&self.app_handle).long_form_chunking,
         );
-        let Some(mut session) = LiveSession::begin(self, mode, &info, &model_id) else {
+        let mut commands = rx.into_iter().peekable();
+        let Some(mut session) =
+            LiveSession::begin(self, mode, &info, &model_id, &mut commands, &cancelled)
+        else {
             // Nothing to decode live: the recording is transcribed in batch.
             self.router.clear();
-            drain_until_finalize(rx);
+            drain_until_finalize(commands);
             return;
         };
         self.touch_activity();
 
-        while let Ok(cmd) = rx.recv() {
+        for cmd in commands {
             match cmd {
                 StreamCmd::Feed(pcm) => {
                     // Audio queued ahead of a cancel is dropped, not decoded.
@@ -1826,8 +1829,8 @@ fn cpp_translation_task(
 /// finalizes or cancels. Used when streaming can't actually run (model not
 /// loaded / not streaming-capable) so the finalize handshake still completes
 /// and the caller falls back to batch transcription.
-fn drain_until_finalize(rx: mpsc::Receiver<StreamCmd>) {
-    while let Ok(cmd) = rx.recv() {
+fn drain_until_finalize(rx: impl IntoIterator<Item = StreamCmd>) {
+    for cmd in rx {
         match cmd {
             StreamCmd::Feed(_) => {}
             StreamCmd::Finalize { reply, .. } => {

@@ -1,7 +1,8 @@
 //! A recording's live decode: a stream the model decodes as audio arrives,
 //! or long-form chunks decoded as the recording goes.
 
-use std::sync::atomic::Ordering;
+use std::iter::Peekable;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use log::{debug, error, info};
@@ -10,7 +11,7 @@ use transcribe_cpp::StreamOptions;
 use super::chunked::{ChunkSetup, ChunkedDecode, PendingSetup};
 use super::policy::LiveDecode;
 use super::{
-    emit_stream_text, join_chunks, lock_perf, PreviewScript, RunOutcome, RunSetup,
+    emit_stream_text, join_chunks, lock_perf, PreviewScript, RunOutcome, RunSetup, StreamCmd,
     StreamFinalizeReply, StreamPerf, TranscriptionManager,
 };
 use crate::audio_toolkit::OutputLanguageEvidence;
@@ -32,6 +33,33 @@ enum LiveDecoder<'a> {
 /// A decoded text and the language the model detected in it, if any.
 type Decoded = (String, Option<String>);
 
+// Only take audio frames. Leave Finalize (including its reply channel) or
+// Cancel in the same queue, even when the recording ends between drafts.
+fn preview_opening(
+    commands: &mut Peekable<impl Iterator<Item = StreamCmd>>,
+    cancelled: &AtomicBool,
+    mut draft: impl FnMut(&[f32]) -> bool,
+) -> Option<Vec<f32>> {
+    const HALF_SECOND: usize = 8_000; // 16 kHz mono
+    let mut audio = Vec::new();
+    let mut next = HALF_SECOND;
+    while let Some(StreamCmd::Feed(frame)) = commands.peek() {
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        audio.extend_from_slice(frame);
+        commands.next();
+        if audio.len() >= next {
+            // A late first frame can already contain the whole opening.
+            if audio.len() >= 4 * HALF_SECOND || !draft(&audio) || next == 3 * HALF_SECOND {
+                break;
+            }
+            next += HALF_SECOND;
+        }
+    }
+    (!cancelled.load(Ordering::Acquire)).then_some(audio)
+}
+
 impl<'a> LiveSession<'a> {
     /// Begins the live decode `mode` picks on the loaded model. `None` when
     /// there is none or it couldn't begin: the recording is then transcribed
@@ -41,6 +69,8 @@ impl<'a> LiveSession<'a> {
         mode: LiveDecode,
         info: &LoadedInfo,
         model_id: &str,
+        commands: &mut Peekable<impl Iterator<Item = StreamCmd>>,
+        cancelled: &AtomicBool,
     ) -> Option<Self> {
         if mode == LiveDecode::None {
             return None;
@@ -55,7 +85,34 @@ impl<'a> LiveSession<'a> {
                 // A stream's language is fixed before any audio, so it can't
                 // be detected; a detect plan falls back.
                 let setup = tm.setup_for(info, &settings, &plan, &[]);
-                let stream = StreamSession::begin(tm, info, &settings, &setup, model_id)?;
+                // Unified English's first native update needs 1040 ms of speech
+                // and 1040 ms of lookahead. Use the already-loaded model for a
+                // few tentative snapshots. Replay every sample to the ordinary
+                // stream so the preview never changes which words get pasted.
+                let hook = crate::live_transcription_hook::current();
+                let mut opening = Vec::new();
+                if hook.is_some() && info.arch == "parakeet" && info.variant == "unified-en-0.6b" {
+                    let mark = tm.engine.cancel_mark();
+                    tm.stream_active.store(true, Ordering::Release);
+                    opening = preview_opening(commands, cancelled, |audio| {
+                        if !tm.router.is_open() {
+                            return false;
+                        }
+                        let Ok(draft) =
+                            tm.run_batch(mark, audio.to_vec(), &setup.run_options, model_id)
+                        else {
+                            return false;
+                        };
+                        if !draft.text.trim().is_empty() {
+                            crate::live_transcription_hook::partial(&hook, "", &draft.text);
+                        }
+                        true
+                    })?;
+                }
+                let mut stream = StreamSession::begin(tm, info, &settings, &setup, model_id)?;
+                if !opening.is_empty() {
+                    stream.feed(opening);
+                }
                 LiveDecoder::Stream(stream, Box::new(setup))
             }
             LiveDecode::Chunked => {
@@ -261,5 +318,58 @@ impl<'a> StreamSession<'a> {
         };
         lock_perf(&self.perf).log_finalized(chars);
         result
+    }
+}
+
+#[cfg(test)]
+mod opening_tests {
+    use super::*;
+
+    #[test]
+    fn drafts_preserve_every_frame_and_the_finalize_handshake() {
+        for (count, expected) in [(3, 0), (14, 1), (31, 3), (56, 3)] {
+            let (reply, _rx) = std::sync::mpsc::channel();
+            let audio: Vec<_> = (0..count * 800).map(|i| i as f32).collect();
+            let mut commands = audio
+                .chunks(800)
+                .map(|x| StreamCmd::Feed(x.to_vec()))
+                .chain([StreamCmd::Finalize {
+                    reply,
+                    samples: audio.len(),
+                }])
+                .peekable();
+            let mut drafts = 0;
+            let mut replay = preview_opening(&mut commands, &AtomicBool::new(false), |pcm| {
+                drafts += 1;
+                assert_eq!(pcm, &audio[..drafts * 8000]);
+                true
+            })
+            .unwrap();
+            assert_eq!(drafts, expected);
+            while let Some(StreamCmd::Feed(pcm)) = commands.peek() {
+                replay.extend_from_slice(pcm);
+                commands.next();
+            }
+            assert_eq!(replay, audio);
+            assert!(
+                matches!(commands.next(), Some(StreamCmd::Finalize { samples, .. }) if samples == audio.len())
+            );
+        }
+    }
+
+    #[test]
+    fn draft_error_keeps_audio_and_cancel_skips_replay() {
+        for cancel in [true, false] {
+            let flag = AtomicBool::new(false);
+            let mut commands = [StreamCmd::Feed(vec![0.2; 8000]), StreamCmd::Cancel]
+                .into_iter()
+                .peekable();
+            let opening = preview_opening(&mut commands, &flag, |_| {
+                flag.store(cancel, Ordering::Release);
+                false
+            });
+            assert_eq!(opening, (!cancel).then(|| vec![0.2; 8000]));
+            assert!(matches!(commands.next(), Some(StreamCmd::Cancel)));
+        }
     }
 }
